@@ -10,6 +10,7 @@ An AI-powered financial news research assistant built with:
 import html
 import os
 import re
+import shutil
 import time
 from urllib.parse import urljoin, urlparse
 
@@ -21,6 +22,7 @@ from dotenv import load_dotenv
 from langchain_classic.chains import RetrievalQAWithSourcesChain
 from langchain_community.document_loaders import UnstructuredURLLoader
 from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
 from langchain_core.prompts import PromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -684,6 +686,17 @@ def parse_sources(raw_sources: str) -> list[str]:
     return cleaned_list
 
 
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
 @st.cache_data(show_spinner=False, ttl=3600)
 def fetch_article_preview(url: str) -> dict[str, str]:
     """
@@ -694,11 +707,7 @@ def fetch_article_preview(url: str) -> dict[str, str]:
     domain = urlparse(url).netloc or "News Article"
     preview = {"title": domain, "image": ""}
     try:
-        resp = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-            timeout=5,
-        )
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=6)
         if resp.status_code != 200:
             return preview
 
@@ -718,6 +727,55 @@ def fetch_article_preview(url: str) -> dict[str, str]:
     except Exception:
         pass
     return preview
+
+
+def load_articles_cleanly(urls: list[str]) -> tuple[list[Document], list[str]]:
+    """
+    Fetch and extract clean text from URLs with browser-like headers so it works
+    reliably both locally and on Streamlit Community Cloud.
+    Falls back to UnstructuredURLLoader if needed, and skips empty pages.
+    """
+    loaded_docs: list[Document] = []
+    failed_notes: list[str] = []
+
+    for url in urls:
+        text = ""
+        try:
+            resp = requests.get(url, headers=BROWSER_HEADERS, timeout=12)
+            if resp.status_code == 200 and resp.text:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for tag in soup(["script", "style", "noscript", "svg", "header", "footer", "nav"]):
+                    tag.decompose()
+
+                # Prefer <article> or <main> paragraphs first; fallback to full cleaned body text
+                container = soup.find("article") or soup.find("main") or soup
+                paragraphs = [p.get_text(" ", strip=True) for p in container.find_all("p")]
+                joined = "\n\n".join(p for p in paragraphs if len(p) > 25)
+                text = joined if len(joined) >= 200 else soup.get_text("\n", strip=True)
+            else:
+                failed_notes.append(f"{urlparse(url).netloc or url}: HTTP {resp.status_code}")
+        except Exception as exc:
+            failed_notes.append(f"{urlparse(url).netloc or url}: {exc}")
+
+        # Fallback to UnstructuredURLLoader with browser headers if BeautifulSoup got too little text
+        if len(text.strip()) < 100:
+            try:
+                fallback = UnstructuredURLLoader(
+                    urls=[url],
+                    continue_on_failure=True,
+                    headers=BROWSER_HEADERS,
+                ).load()
+                if fallback and fallback[0].page_content.strip():
+                    text = fallback[0].page_content.strip()
+            except Exception:
+                pass
+
+        if len(text.strip()) >= 50:
+            loaded_docs.append(Document(page_content=text.strip(), metadata={"source": url}))
+        elif not any(urlparse(url).netloc in note for note in failed_notes):
+            failed_notes.append(f"{urlparse(url).netloc or url}: No readable text extracted (site may block cloud IPs)")
+
+    return loaded_docs, failed_notes
 
 
 # ---------------------------------------------------------------------------
@@ -757,12 +815,14 @@ if "index_notice" not in st.session_state:
     st.session_state.index_notice = ""
 
     
-def reset_workspace():
-    # Clear all URL inputs
-    for i in range(10):
-        st.session_state.pop(f"url_{i}", None)
+def reset_workspace() -> None:
+    """Clear all URL inputs, saved FAISS index on disk, and Q&A results."""
+    for k in list(st.session_state.keys()):
+        if k.startswith("url_"):
+            st.session_state[k] = ""
 
-    # Reset all research data
+    shutil.rmtree(INDEX_DIR, ignore_errors=True)
+
     st.session_state.update({
         "url_count": 3,
         "indexed_urls": [],
@@ -773,11 +833,9 @@ def reset_workspace():
         "last_chunks": [],
         "index_notice": "",
         "research_question": "",
-    })    
+    })
 
-# ---------------------------------------------------------------------------
-# Top Header Bar
-# ---------------------------------------------------------------------------
+
 # ---------------------------------------------------------------------------
 # Top Header Bar
 # ---------------------------------------------------------------------------
@@ -812,11 +870,12 @@ with header_col:
 
 with reset_col:
     st.button(
-        "↻ Reset",
+        "Reset",
+        icon=":material/refresh:",
         key="reset_workspace_btn",
-        help="Clear workspace and start a new research session",
+        help="Clear URLs, FAISS index, and answers to start fresh",
         on_click=reset_workspace,
-        use_container_width=True
+        use_container_width=True,
     )
 
 # ---------------------------------------------------------------------------
@@ -866,25 +925,24 @@ with col_left:
                     try:
                         index_start = time.perf_counter()
 
-                        # 1. Scrape article text & URL metadata
+                        # 1. Scrape article text & URL metadata using browser headers
                         st.write("1/4 Loading article content from URLs...")
                         progress_bar.progress(15, text="15% — Scraping articles...")
-                        loader = UnstructuredURLLoader(urls=urls)
-                        data = loader.load()
+                        data, failed_notes = load_articles_cleanly(urls)
 
                         if not data:
                             progress_bar.empty()
                             status_box.update(label="Indexing failed", state="error", expanded=True)
-                            st.error("Could not extract content from those URLs. Check the links and try again.")
+                            reason_msg = " | ".join(failed_notes) if failed_notes else "No readable text found."
+                            st.error(
+                                f"Could not extract content from those URLs ({reason_msg}). "
+                                "Some websites block cloud server IPs—try another article URL."
+                            )
                         else:
                             # 2. Fetch article thumbnails & titles for rich UI cards
                             st.write(f"2/4 Loaded {len(data)} article(s). Fetching titles & thumbnails...")
                             progress_bar.progress(40, text="40% — Fetching previews...")
-                            loaded_urls = [
-                                doc.metadata["source"]
-                                for doc in data
-                                if doc.metadata.get("source")
-                            ]
+                            loaded_urls = [doc.metadata["source"] for doc in data]
                             for u in loaded_urls:
                                 fetch_article_preview(u)
 
@@ -895,37 +953,43 @@ with col_left:
                                 chunk_size=CHUNK_SIZE,
                                 chunk_overlap=CHUNK_OVERLAP,
                             )
-                            docs = splitter.split_documents(data)
+                            docs = [d for d in splitter.split_documents(data) if d.page_content.strip()]
 
-                            # 4. Embed chunks with Gemini and save locally into FAISS
-                            st.write(f"4/4 Embedding {len(docs)} chunks (768 dims) into FAISS...")
-                            progress_bar.progress(85, text="85% — Building FAISS vector index...")
-                            vectorindex = FAISS.from_documents(
-                                docs,
-                                embeddings,
-                                normalize_L2=True,
-                            )
-                            vectorindex.save_local(INDEX_DIR)
+                            if not docs:
+                                progress_bar.empty()
+                                status_box.update(label="Indexing failed", state="error", expanded=True)
+                                st.error("Articles loaded but produced 0 text chunks.")
+                            else:
+                                # 4. Embed chunks with Gemini and save locally into FAISS
+                                st.write(f"4/4 Embedding {len(docs)} chunks (768 dims) into FAISS...")
+                                progress_bar.progress(85, text="85% — Building FAISS vector index...")
+                                vectorindex = FAISS.from_documents(
+                                    docs,
+                                    embeddings,
+                                    normalize_L2=True,
+                                )
+                                vectorindex.save_local(INDEX_DIR)
 
-                            elapsed = time.perf_counter() - index_start
-                            progress_bar.progress(100, text="100% — Indexing complete!")
-                            status_box.update(
-                                label=f"Indexed {len(loaded_urls)} article(s) into {len(docs)} chunks",
-                                state="complete",
-                                expanded=False,
-                            )
+                                elapsed = time.perf_counter() - index_start
+                                progress_bar.progress(100, text="100% — Indexing complete!")
+                                status_box.update(
+                                    label=f"Indexed {len(loaded_urls)} article(s) into {len(docs)} chunks",
+                                    state="complete",
+                                    expanded=False,
+                                )
 
-                            # Update session state and refresh UI
-                            st.session_state.indexed_urls = loaded_urls
-                            st.session_state.chunk_count = len(docs)
-                            st.session_state.last_query = ""
-                            st.session_state.last_result = None
-                            st.session_state.last_chunks = []
-                            st.session_state.last_latency = None
-                            st.session_state.index_notice = (
-                                f"Indexed {len(loaded_urls)} article(s) into {len(docs)} chunks in {elapsed:.1f}s."
-                            )
-                            st.rerun()
+                                # Update session state and refresh UI
+                                st.session_state.indexed_urls = loaded_urls
+                                st.session_state.chunk_count = len(docs)
+                                st.session_state.last_query = ""
+                                st.session_state.last_result = None
+                                st.session_state.last_chunks = []
+                                st.session_state.last_latency = None
+                                note = f"Indexed {len(loaded_urls)} article(s) into {len(docs)} chunks in {elapsed:.1f}s."
+                                if failed_notes:
+                                    note += f" (Skipped: {', '.join(failed_notes)})"
+                                st.session_state.index_notice = note
+                                st.rerun()
                     except Exception as exc:
                         progress_bar.empty()
                         status_box.update(label="Indexing failed", state="error", expanded=True)
