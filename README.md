@@ -10,11 +10,13 @@
 
 ## Overview
 
-EquityAI is a Generative AI research assistant that transforms web articles into a searchable knowledge base and enables users to ask natural-language questions about their content.
+EquityAI is an intelligent Generative AI research assistant that transforms web articles into a searchable knowledge base, enabling users to ask natural-language questions and receive context-aware, source-backed answers. Built using Retrieval-Augmented Generation (RAG), Google Gemini, LangChain, FAISS and Streamlit, the application supports article research across multiple domains, including technology, science, education, business and current affairs.
 
-Originally inspired by financial news research, the application uses a domain-independent Retrieval-Augmented Generation (RAG) architecture. It can process accessible articles on technology, business, science, education, current affairs and other topics, provided their content can be extracted.
+### 🚀 Live Demo
 
-Instead of relying solely on an LLM's pretrained knowledge, EquityAI retrieves relevant passages from indexed articles and supplies them to Google Gemini to generate context-aware answers with source references.
+[![Launch Application](https://img.shields.io/badge/Live_Demo-Launch_Application-0F766E?style=for-the-badge&logo=streamlit&logoColor=white)](https://equityai-intelligent-financial-news-research-assistant-4i92a7t.streamlit.app/)
+
+Experience the application by adding article URLs, indexing their content and generating AI-powered answers with source attribution.
 
 ## Key Features
 
