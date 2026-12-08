@@ -1,0 +1,6 @@
+.env
+secret.py
+.venv/
+__pycache__/
+faiss_index/
+faiss_index_gemini/
